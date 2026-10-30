@@ -305,23 +305,31 @@ class Channel:
         Streamer page (HTML) --parse-> Streamer Settings (JavaScript) --parse-> Spade URL
 
         For mobile view, spade_url is available immediately from the page, skipping step #2.
+        Falls back to the hardcoded Twitch spade URL if extraction fails.
         """
         SETTINGS_PATTERN: str = r'src="(https://[\w.]+/config/settings\.[0-9a-f]{32}\.js)"'
         SPADE_PATTERN: str = r'"spade_?url": ?"(https://[.\w\-/]+)"'
-        async with self._twitch.request("GET", self.url) as response1:
-            streamer_html: str = await response1.text(encoding="utf8")
-        match = re.search(SPADE_PATTERN, streamer_html, re.I)
-        if not match:
-            match = re.search(SETTINGS_PATTERN, streamer_html, re.I)
+        SPADE_FALLBACK = URLType("https://spade.twitch.tv/track")
+        try:
+            async with self._twitch.request("GET", self.url) as response1:
+                streamer_html: str = await response1.text(encoding="utf8")
+            match = re.search(SPADE_PATTERN, streamer_html, re.I)
             if not match:
-                raise MinerException("Error while spade_url extraction: step #1")
-            streamer_settings = match.group(1)
-            async with self._twitch.request("GET", streamer_settings) as response2:
-                settings_js: str = await response2.text(encoding="utf8")
-            match = re.search(SPADE_PATTERN, settings_js, re.I)
-            if not match:
-                raise MinerException("Error while spade_url extraction: step #2")
-        return URLType(match.group(1))
+                match = re.search(SETTINGS_PATTERN, streamer_html, re.I)
+                if not match:
+                    logger.warning("Spade URL extraction failed (step #1), using fallback")
+                    return SPADE_FALLBACK
+                streamer_settings = match.group(1)
+                async with self._twitch.request("GET", streamer_settings) as response2:
+                    settings_js: str = await response2.text(encoding="utf8")
+                match = re.search(SPADE_PATTERN, settings_js, re.I)
+                if not match:
+                    logger.warning("Spade URL extraction failed (step #2), using fallback")
+                    return SPADE_FALLBACK
+            return URLType(match.group(1))
+        except Exception:
+            logger.warning("Spade URL extraction error, using fallback")
+            return SPADE_FALLBACK
 
     def _check_drops_enabled(self, available_drops: list[JsonType]) -> bool:
         return any(

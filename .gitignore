@@ -10,6 +10,7 @@ __pycache__
 /Twitch Drops Miner
 # Dev files
 *.new
+*.bak
 /env
 /cache
 /*.jar

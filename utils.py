@@ -243,6 +243,7 @@ def merge_json(obj: JsonType, template: Mapping[Any, Any]) -> None:
 
 def json_load(path: Path, defaults: _JSON_T, *, merge: bool = True) -> _JSON_T:
     new_path: Path = path.with_name(f"{path.name}.new")
+    bak_path: Path = path.with_suffix(f"{path.suffix}.bak")
     combined: JsonType | None = None
     # try new file first
     if new_path.exists():
@@ -254,8 +255,21 @@ def json_load(path: Path, defaults: _JSON_T, *, merge: bool = True) -> _JSON_T:
             new_path.unlink()
     # try the old file
     if combined is None and path.exists():
-        with path.open('r', encoding="utf8") as file:
-            combined = _remove_missing(json.load(file, object_hook=_deserialize))
+        try:
+            with path.open('r', encoding="utf8") as file:
+                combined = _remove_missing(json.load(file, object_hook=_deserialize))
+        except json.JSONDecodeError:
+            logger.warning(f"Settings file '{path.name}' is corrupted, attempting backup restore...")
+            path.unlink()
+    # try backup file if main file failed
+    if combined is None and bak_path.exists():
+        try:
+            with bak_path.open('r', encoding="utf8") as file:
+                combined = _remove_missing(json.load(file, object_hook=_deserialize))
+            logger.info(f"Restored settings from backup: '{bak_path.name}'")
+        except json.JSONDecodeError:
+            bak_path.unlink()
+            logger.warning(f"Backup file '{bak_path.name}' is also corrupted, using defaults.")
     # handle defaults and merging
     if combined is None:
         combined = dict(defaults)  # always make a copy of defaults
@@ -266,6 +280,14 @@ def json_load(path: Path, defaults: _JSON_T, *, merge: bool = True) -> _JSON_T:
 
 def json_save(path: Path, contents: Mapping[Any, Any], *, sort: bool = False) -> None:
     new_path: Path = path.with_name(f"{path.name}.new")
+    bak_path: Path = path.with_suffix(f"{path.suffix}.bak")
+    # create backup before saving
+    if path.exists():
+        try:
+            import shutil
+            shutil.copy2(path, bak_path)
+        except OSError:
+            pass
     with new_path.open('w', encoding="utf8") as file:
         json.dump(contents, file, default=_serialize, sort_keys=sort, indent=4)
     new_path.replace(path)
