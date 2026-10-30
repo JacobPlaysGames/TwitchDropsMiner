@@ -9,6 +9,7 @@ import asyncio
 import logging
 import plistlib
 import tkinter as tk
+from time import time
 from pathlib import Path
 from collections import abc
 from textwrap import dedent
@@ -207,6 +208,36 @@ class PaddedListbox(tk.Listbox):
         if "borderwidth" not in kwargs:
             kwargs["borderwidth"] = 1
         self.configure(*args, padding=padding, **kwargs)
+        # drag-and-drop support
+        self._drag_start_index: int | None = None
+        self.bind("<ButtonPress-1>", self._drag_start)
+        self.bind("<B1-Motion>", self._drag_motion)
+        self.bind("<ButtonRelease-1>", self._drag_end)
+
+    def _drag_start(self, event):
+        self._drag_start_index = self.nearest(event.y)
+
+    def _drag_motion(self, event):
+        if self._drag_start_index is None:
+            return
+        target = self.nearest(event.y)
+        if target != self._drag_start_index and 0 <= target < self.size():
+            # get the item
+            item = self.get(self._drag_start_index)
+            # remove from old position
+            self.delete(self._drag_start_index)
+            # insert at new position
+            self.insert(target, item)
+            # update selection
+            self.selection_set(target)
+            self._drag_start_index = target
+
+    def _drag_end(self, event):
+        if self._drag_start_index is not None:
+            # trigger a callback if set
+            if hasattr(self, '_on_reorder') and self._on_reorder:
+                self._on_reorder()
+        self._drag_start_index = None
 
     def grid(self, *args, **kwargs):
         return self._frame.grid(*args, **kwargs)
@@ -800,12 +831,30 @@ class CampaignProgress:
 
 class ConsoleOutput:
     def __init__(self, manager: GUIManager, master: ttk.Widget):
+        self._manager = manager
         frame = ttk.LabelFrame(master, text=_("gui", "output"), padding=(4, 0, 4, 4))
         frame.grid(column=0, row=3, columnspan=3, sticky="nsew", padx=2)
         # tell master frame that the containing row can expand
         master.rowconfigure(3, weight=1)
-        frame.rowconfigure(0, weight=1)  # let the frame expand
+        frame.rowconfigure(1, weight=1)  # let the frame expand
         frame.columnconfigure(0, weight=1)
+        # search bar (initially hidden)
+        self._search_var = tk.StringVar()
+        self._search_frame = ttk.Frame(frame)
+        self._search_frame.grid(column=0, row=0, sticky="ew", pady=(0, 2))
+        self._search_frame.columnconfigure(1, weight=1)
+        ttk.Label(self._search_frame, text="Find:").grid(column=0, row=0, padx=(0, 4))
+        self._search_entry = ttk.Entry(
+            self._search_frame, textvariable=self._search_var
+        )
+        self._search_entry.grid(column=1, row=0, sticky="ew")
+        self._search_entry.bind("<Return>", self._search_next)
+        self._search_entry.bind("<Escape>", self._hide_search)
+        ttk.Button(
+            self._search_frame, text="Next", command=self._search_next
+        ).grid(column=2, row=0, padx=(4, 0))
+        self._search_frame.grid_remove()  # hidden by default
+        # console text
         xscroll = ttk.Scrollbar(frame, orient="horizontal")
         yscroll = ttk.Scrollbar(frame, orient="vertical")
         self._text = tk.Text(
@@ -820,9 +869,38 @@ class ConsoleOutput:
         )
         xscroll.config(command=self._text.xview)
         yscroll.config(command=self._text.yview)
-        self._text.grid(column=0, row=0, sticky="nsew")
-        xscroll.grid(column=0, row=1, sticky="ew")
-        yscroll.grid(column=1, row=0, sticky="ns")
+        self._text.grid(column=0, row=1, sticky="nsew")
+        xscroll.grid(column=0, row=2, sticky="ew")
+        yscroll.grid(column=1, row=1, sticky="ns")
+        # Ctrl+F to show search
+        self._text.bind("<Control-f>", self._show_search)
+        self._text.bind("<Control-F>", self._show_search)
+
+    def _show_search(self, event=None):
+        self._search_frame.grid()
+        self._search_entry.focus_set()
+
+    def _hide_search(self, event=None):
+        self._search_frame.grid_remove()
+        self._text.tag_remove("search_highlight", "1.0", "end")
+
+    def _search_next(self, event=None):
+        query = self._search_var.get()
+        self._text.tag_remove("search_highlight", "1.0", "end")
+        if not query:
+            return
+        self._text.tag_configure("search_highlight", background="yellow", foreground="black")
+        # start search from current position
+        start = self._text.index("insert")
+        pos = self._text.search(query, start, stopindex="end", nocase=True)
+        if not pos:
+            # wrap around
+            pos = self._text.search(query, "1.0", stopindex=start, nocase=True)
+        if pos:
+            end = f"{pos}+{len(query)}c"
+            self._text.tag_add("search_highlight", pos, end)
+            self._text.mark_set("insert", end)
+            self._text.see(pos)
 
     def print(self, message: str):
         stamp = datetime.now().strftime("%X")
@@ -830,7 +908,7 @@ class ConsoleOutput:
             message = message.replace('\n', f"\n{stamp}: ")
         self._text.config(state="normal")
         self._text.insert("end", f"{stamp}: {message}\n")
-        self._text.see("end")  # scroll to the newly added line
+        self._text.see("end")
         self._text.config(state="disabled")
 
     def configure_theme(self, *, bg: str, fg: str, sel_bg: str, sel_fg: str):
@@ -842,6 +920,70 @@ class ConsoleOutput:
             selectbackground=sel_bg,
             selectforeground=sel_fg,
         )
+
+
+class SessionStats:
+    def __init__(self, manager: GUIManager, master: ttk.Widget):
+        self._manager = manager
+        frame = ttk.LabelFrame(master, text="Session Stats", padding=(4, 0, 4, 4))
+        frame.grid(column=0, row=4, columnspan=3, sticky="nsew", padx=2)
+        self._uptime_var = StringVar(frame, value="Uptime: 0:00:00")
+        self._drops_var = StringVar(frame, value="Drops: 0")
+        self._minutes_var = StringVar(frame, value="Watched: 0m")
+        self._rate_var = StringVar(frame, value="Rate: -")
+        self._top_game_var = StringVar(frame, value="Top: -")
+        ttk.Label(frame, textvariable=self._uptime_var).grid(column=0, row=0, padx=(0, 12))
+        ttk.Label(frame, textvariable=self._drops_var).grid(column=1, row=0, padx=(0, 12))
+        ttk.Label(frame, textvariable=self._minutes_var).grid(column=2, row=0, padx=(0, 12))
+        ttk.Label(frame, textvariable=self._rate_var).grid(column=3, row=0, padx=(0, 12))
+        ttk.Label(frame, textvariable=self._top_game_var).grid(column=4, row=0)
+        # cached values to avoid redundant .set() calls
+        self._prev_uptime = ""
+        self._prev_drops = ""
+        self._prev_watched = ""
+        self._prev_rate = ""
+        self._prev_top = ""
+        self._tick()
+
+    def _tick(self):
+        self.update()
+        self._manager._root.after(1000, self._tick)
+
+    def _set_if_changed(self, var: StringVar, value: str, cache_attr: str):
+        if getattr(self, cache_attr) != value:
+            var.set(value)
+            setattr(self, cache_attr, value)
+
+    def update(self):
+        twitch = self._manager._twitch
+        elapsed = time() - twitch._session_start
+        hours = int(elapsed // 3600)
+        mins = int((elapsed % 3600) // 60)
+        secs = int(elapsed % 60)
+        self._set_if_changed(
+            self._uptime_var, f"Uptime: {hours}:{mins:02}:{secs:02}", "_prev_uptime"
+        )
+        self._set_if_changed(
+            self._drops_var, f"Drops: {twitch._drops_claimed}", "_prev_drops"
+        )
+        watch_secs = twitch._watch_time
+        if hasattr(twitch, '_watch_start') and twitch._watch_start is not None:
+            watch_secs += time() - twitch._watch_start
+        w_hours = int(watch_secs // 3600)
+        w_mins = int((watch_secs % 3600) // 60)
+        if w_hours > 0:
+            watched_str = f"Watched: {w_hours}h {w_mins}m"
+        else:
+            watched_str = f"Watched: {w_mins}m"
+        self._set_if_changed(self._minutes_var, watched_str, "_prev_watched")
+        if twitch._drops_claimed > 0:
+            rate = twitch._drops_claimed / max(watch_secs / 60, 1)
+            rate_str = f"Rate: {rate:.2f}/min"
+            self._set_if_changed(self._rate_var, rate_str, "_prev_rate")
+        if twitch._game_minutes:
+            top_game = max(twitch._game_minutes, key=twitch._game_minutes.get)
+            top_str = f"Top: {top_game} ({twitch._game_minutes[top_game]}m)"
+            self._set_if_changed(self._top_game_var, top_str, "_prev_top")
 
 
 class _Buttons(TypedDict):
@@ -884,6 +1026,7 @@ class ChannelList:
         table.tag_configure("watching", background="gray70")
         table.bind("<Button-1>", self._disable_column_resize)
         table.bind("<<TreeviewSelect>>", self._selected)
+        table.bind("<Double-Button-1>", self._on_double_click)
         self._add_column("#0", '', width=0)
         self._add_column(
             "channel", _("gui", "channels", "headings", "channel"), width=100, anchor='w'
@@ -904,6 +1047,14 @@ class ChannelList:
         )
         self._add_column("acl_base", "📋", width_template="✔")
         self._channel_map: dict[str, Channel] = {}
+        self._redraw_after_id: str | None = None
+        # right-click context menu for pin/block
+        self._menu = tk.Menu(table, tearoff=0)
+        self._menu.add_command(label=_("gui", "channels", "switch"), command=manager._twitch.state_change(State.CHANNEL_SWITCH))
+        self._menu.add_separator()
+        self._menu.add_command(label="Pin Channel", command=self._pin_channel)
+        self._menu.add_command(label="Block Channel", command=self._block_channel)
+        table.bind("<Button-3>", self._show_context_menu)  # right-click
 
     def _add_column(
         self,
@@ -956,12 +1107,24 @@ class ChannelList:
         else:
             self._buttons["switch"].config(state="disabled")
 
+    def _on_double_click(self, event):
+        iid = self._table.identify_row(event.y)
+        if iid:
+            self._table.selection_set(iid)
+            self._manager._twitch.change_state(State.CHANNEL_SWITCH)
+
     def _measure(self, text: str) -> int:
         # we need this because columns have 9-10 pixels of padding that cuts text off
         return self._font.measure(text) + 10
 
     def _redraw(self):
-        # this forces a redraw that recalculates widget width
+        # debounce: only redraw once after all column width changes settle
+        if self._redraw_after_id is not None:
+            self._manager._root.after_cancel(self._redraw_after_id)
+        self._redraw_after_id = self._manager._root.after(16, self._do_redraw)
+
+    def _do_redraw(self):
+        self._redraw_after_id = None
         self._table.event_generate("<<ThemeChanged>>")
 
     def _adjust_width(self, column: str, value: str):
@@ -1076,6 +1239,34 @@ class ChannelList:
         iid = channel.iid
         del self._channel_map[iid]
         self._table.delete(iid)
+
+    def _show_context_menu(self, event):
+        iid = self._table.identify_row(event.y)
+        if iid:
+            self._table.selection_set(iid)
+            self._menu.post(event.x_root, event.y_root)
+
+    def _pin_channel(self):
+        channel = self.get_selection()
+        if channel is None:
+            return
+        settings = self._manager._twitch.settings
+        name = channel.name
+        if name in settings.pinned_channels:
+            settings.pinned_channels.remove(name)
+        else:
+            settings.pinned_channels.append(name)
+
+    def _block_channel(self):
+        channel = self.get_selection()
+        if channel is None:
+            return
+        settings = self._manager._twitch.settings
+        name = channel.name
+        if name in settings.blocked_channels:
+            settings.blocked_channels.remove(name)
+        else:
+            settings.blocked_channels.append(name)
 
 
 class TrayIcon:
@@ -1237,6 +1428,7 @@ class InventoryOverview:
         self._manager = manager
         self._cache: ImageCache = manager._cache
         self._settings: Settings = manager._twitch.settings
+        self._canvas_after_id: str | None = None
         self._filters = {
             "not_linked": IntVar(
                 master, self._settings.priority_mode is PriorityMode.PRIORITY_ONLY
@@ -1377,8 +1569,39 @@ class InventoryOverview:
         self._canvas_update()
 
     def _canvas_update(self, event: tk.Event[tk.Canvas] | None = None):
+        # debounce: cancel any pending update and schedule a new one
+        if self._canvas_after_id is not None:
+            self._manager._root.after_cancel(self._canvas_after_id)
+        self._canvas_after_id = self._manager._root.after(50, self._do_canvas_update)
+
+    def _do_canvas_update(self):
+        self._canvas_after_id = None
         self._canvas.update_idletasks()
         self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+
+    def _toggle_boost(self, game_name: str):
+        if game_name in self._settings.boosted_games:
+            self._settings.boosted_games.remove(game_name)
+        else:
+            self._settings.boosted_games.append(game_name)
+        self._settings.alter()
+
+    def _toggle_force_watch(self, game_name: str):
+        if game_name in self._settings.force_watch_games:
+            self._settings.force_watch_games.remove(game_name)
+        else:
+            self._settings.force_watch_games.append(game_name)
+        self._settings.alter()
+
+    def _on_force_check(self, game_name: str, var: tk.BooleanVar):
+        if var.get():
+            if game_name not in self._settings.force_watch_games:
+                self._settings.force_watch_games.append(game_name)
+        else:
+            if game_name in self._settings.force_watch_games:
+                self._settings.force_watch_games.remove(game_name)
+        self._settings.alter()
+        self._manager._twitch.change_state(State.INVENTORY_FETCH)
 
     def _on_mousewheel(self, event: tk.Event[tk.Misc]):
         delta = -1 if event.delta > 0 else 1
@@ -1393,12 +1616,38 @@ class InventoryOverview:
         campaign_frame = ttk.Frame(self._main_frame, relief="ridge", borderwidth=1, padding=4)
         campaign_frame.grid(column=0, row=len(self._campaigns), sticky="nsew", pady=3)
         campaign_frame.rowconfigure(4, weight=1)
+        campaign_frame.columnconfigure(0, weight=0)
         campaign_frame.columnconfigure(1, weight=1)
         campaign_frame.columnconfigure(3, weight=10000)
+        # right-click context menu for boosting game priority
+        menu = tk.Menu(campaign_frame, tearoff=0)
+        game_name = campaign.game.name
+        is_boosted = game_name in self._settings.boosted_games
+        menu.add_command(
+            label="Unboost Game" if is_boosted else "Boost Game",
+            command=lambda g=game_name: self._toggle_boost(g),
+        )
+        is_forced = game_name in self._settings.force_watch_games
+        menu.add_command(
+            label="Unforce Watch" if is_forced else "Force Watch",
+            command=lambda g=game_name: self._toggle_force_watch(g),
+        )
+        campaign_frame.bind("<Button-3>", lambda e, m=menu: m.post(e.x_root, e.y_root))
+        # Force Watch checkbox
+        force_var = tk.BooleanVar(
+            value=game_name in self._settings.force_watch_games
+        )
+        force_check = ttk.Checkbutton(
+            campaign_frame,
+            text="Force",
+            variable=force_var,
+            command=lambda g=game_name, v=force_var: self._on_force_check(g, v),
+        )
+        force_check.grid(column=0, row=0, sticky="w", padx=(0, 2))
         # Name
         ttk.Label(
             campaign_frame, text=campaign.name, takefocus=False, width=45
-        ).grid(column=0, row=0, columnspan=2, sticky="w")
+        ).grid(column=1, row=0, columnspan=2, sticky="w")
         # Status
         status_text, status_color = self.get_status(campaign)
         status_label = ttk.Label(
@@ -1606,6 +1855,11 @@ class SettingsPanel:
             "available_drops_check": IntVar(
                 master, int(self._settings.available_drops_check)
             ),
+            "sound_on_claim": IntVar(master, int(self._settings.sound_on_claim)),
+            "quiet_hours_enabled": IntVar(master, int(self._settings.quiet_hours_enabled)),
+            "quiet_hours_start": StringVar(master, self._settings.quiet_hours_start),
+            "quiet_hours_end": StringVar(master, self._settings.quiet_hours_end),
+            "disable_special_games": IntVar(master, int(self._settings.disable_special_games)),
         }
         self._game_names: set[str] = set()
         master.rowconfigure(0, weight=1)
@@ -1674,6 +1928,48 @@ class SettingsPanel:
             variable=self._vars["dark_mode"],
             command=self.update_dark_mode,
         ).grid(column=1, row=irow, sticky="w")
+        # Sound on claim checkbox
+        ttk.Label(
+            checkboxes_frame, text="Sound on drop claim"
+        ).grid(column=0, row=(irow := irow + 1), sticky="e")
+        ttk.Checkbutton(
+            checkboxes_frame,
+            variable=self._vars["sound_on_claim"],
+            command=lambda: setattr(
+                self._settings,
+                "sound_on_claim",
+                bool(self._vars["sound_on_claim"].get()),
+            ),
+        ).grid(column=1, row=irow, sticky="w")
+        # Quiet hours checkbox
+        ttk.Label(
+            checkboxes_frame, text="Quiet hours (pause mining)"
+        ).grid(column=0, row=(irow := irow + 1), sticky="e")
+        ttk.Checkbutton(
+            checkboxes_frame,
+            variable=self._vars["quiet_hours_enabled"],
+            command=lambda: setattr(
+                self._settings,
+                "quiet_hours_enabled",
+                bool(self._vars["quiet_hours_enabled"].get()),
+            ),
+        ).grid(column=1, row=irow, sticky="w")
+        # Disable special events checkbox
+        ttk.Label(
+            checkboxes_frame, text="Disable special event farming"
+        ).grid(column=0, row=(irow := irow + 1), sticky="e")
+        ttk.Checkbutton(
+            checkboxes_frame,
+            variable=self._vars["disable_special_games"],
+            command=lambda: (
+                setattr(
+                    self._settings,
+                    "disable_special_games",
+                    bool(self._vars["disable_special_games"].get()),
+                ),
+                self._manager._twitch.change_state(State.INVENTORY_FETCH),
+            ),
+        ).grid(column=1, row=irow, sticky="w")
         ttk.Label(
             checkboxes_frame, text=_("gui", "settings", "general", "priority_mode")
         ).grid(column=0, row=(irow := irow + 1), sticky="e")
@@ -1698,6 +1994,24 @@ class SettingsPanel:
         )
         self._proxy.config(validatecommand=partial(proxy_validate, self._proxy, self._settings))
         self._proxy.grid(column=0, row=1)
+
+        # Quiet hours time frame
+        qh_frame = ttk.Frame(general_center)
+        qh_frame.grid(column=0, row=3)
+        ttk.Label(qh_frame, text="Quiet hours start (HH:MM): ").grid(column=0, row=0)
+        ttk.Entry(
+            qh_frame, textvariable=self._vars["quiet_hours_start"], width=6
+        ).grid(column=1, row=0)
+        ttk.Label(qh_frame, text="  End: ").grid(column=2, row=0)
+        ttk.Entry(
+            qh_frame, textvariable=self._vars["quiet_hours_end"], width=6
+        ).grid(column=3, row=0)
+        # save quiet hours on focus out
+        def _save_qh(*args):
+            self._settings.quiet_hours_start = self._vars["quiet_hours_start"].get()
+            self._settings.quiet_hours_end = self._vars["quiet_hours_end"].get()
+        self._vars["quiet_hours_start"].trace_add("write", lambda *a: _save_qh())
+        self._vars["quiet_hours_end"].trace_add("write", lambda *a: _save_qh())
 
         # Advanced section
         advanced_frame = ttk.LabelFrame(
@@ -1768,6 +2082,7 @@ class SettingsPanel:
         )
         self._priority_list.grid(column=0, row=1, rowspan=5, sticky="nsew")
         self._priority_list.insert("end", *self._settings.priority)
+        self._priority_list._on_reorder = self._sync_priority_from_drag
         weight_scale: int = 5
         ttk.Button(  # Move to top
             priority_frame,
@@ -1844,6 +2159,19 @@ class SettingsPanel:
             text=_("gui", "settings", "reload"),
             command=self._manager._twitch.state_change(State.INVENTORY_FETCH),
         ).grid(column=1, row=0)
+        ttk.Separator(reload_frame, orient="vertical").grid(
+            column=2, row=0, padx=8, sticky="ns"
+        )
+        ttk.Button(
+            reload_frame,
+            text="Export Settings",
+            command=self._export_settings,
+        ).grid(column=3, row=0)
+        ttk.Button(
+            reload_frame,
+            text="Import Settings",
+            command=self._import_settings,
+        ).grid(column=4, row=0)
 
     def reload_priority_display(self) -> None:
         # Rebuild the priority listbox and priority-mode combobox from current settings.
@@ -2010,6 +2338,12 @@ class SettingsPanel:
             return None
         return selection[0]
 
+    def _sync_priority_from_drag(self) -> None:
+        """Sync the priority list from a drag-and-drop reorder."""
+        new_order = list(self._priority_list.get(0, "end"))
+        self._settings.priority = new_order
+        self._settings.alter()
+
     def priority_move(self, amount: int) -> None:
         # amount > 0 = up, amount < 0 = down
         idx: int | None = self._priority_idx()
@@ -2096,6 +2430,88 @@ class SettingsPanel:
             self._settings.exclude.discard(item)
             self._settings.alter()
             self.update_excluded_choices()
+
+    def _export_settings(self):
+        import json
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+            title="Export Settings",
+        )
+        if not path:
+            return
+        export_data = {
+            "priority": list(self._settings.priority),
+            "exclude": sorted(self._settings.exclude),
+            "pinned_channels": list(self._settings.pinned_channels),
+            "blocked_channels": list(self._settings.blocked_channels),
+            "boosted_games": list(self._settings.boosted_games),
+            "force_watch_games": list(self._settings.force_watch_games),
+            "priority_mode": self._settings.priority_mode.value,
+            "quiet_hours_enabled": self._settings.quiet_hours_enabled,
+            "quiet_hours_start": self._settings.quiet_hours_start,
+            "quiet_hours_end": self._settings.quiet_hours_end,
+            "sound_on_claim": self._settings.sound_on_claim,
+            "disable_special_games": self._settings.disable_special_games,
+        }
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(export_data, f, indent=4)
+        self._manager._twitch.print(f"Settings exported to: {path}")
+
+    def _import_settings(self):
+        import json
+        from tkinter import filedialog, messagebox
+        path = filedialog.askopenfilename(
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+            title="Import Settings",
+        )
+        if not path:
+            return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError) as e:
+            messagebox.showerror("Import Error", f"Failed to read file:\n{e}")
+            return
+        if "priority" in data:
+            self._settings.priority = data["priority"]
+            self._priority_list.delete(0, "end")
+            self._priority_list.insert("end", *self._settings.priority)
+        if "exclude" in data:
+            self._settings.exclude = set(data["exclude"])
+            self._exclude_list.delete(0, "end")
+            self._exclude_list.insert("end", *sorted(self._settings.exclude))
+        if "pinned_channels" in data:
+            self._settings.pinned_channels = data["pinned_channels"]
+        if "blocked_channels" in data:
+            self._settings.blocked_channels = data["blocked_channels"]
+        if "boosted_games" in data:
+            self._settings.boosted_games = data["boosted_games"]
+        if "force_watch_games" in data:
+            self._settings.force_watch_games = data["force_watch_games"]
+        if "priority_mode" in data:
+            try:
+                self._settings.priority_mode = PriorityMode(data["priority_mode"])
+            except ValueError:
+                pass
+        if "quiet_hours_enabled" in data:
+            self._settings.quiet_hours_enabled = data["quiet_hours_enabled"]
+            self._vars["quiet_hours_enabled"].set(int(data["quiet_hours_enabled"]))
+        if "quiet_hours_start" in data:
+            self._settings.quiet_hours_start = data["quiet_hours_start"]
+            self._vars["quiet_hours_start"].set(data["quiet_hours_start"])
+        if "quiet_hours_end" in data:
+            self._settings.quiet_hours_end = data["quiet_hours_end"]
+            self._vars["quiet_hours_end"].set(data["quiet_hours_end"])
+        if "sound_on_claim" in data:
+            self._settings.sound_on_claim = data["sound_on_claim"]
+            self._vars["sound_on_claim"].set(int(data["sound_on_claim"]))
+        if "disable_special_games" in data:
+            self._settings.disable_special_games = data["disable_special_games"]
+            self._vars["disable_special_games"].set(int(data["disable_special_games"]))
+        self._settings.alter()
+        self._manager._twitch.print(f"Settings imported from: {path}")
 
 
 class HelpTab:
@@ -2229,6 +2645,7 @@ class WeeklyPicker:
         bold = nametofont("TkDefaultFont").copy()
         bold.configure(weight="bold")
         self._bold = bold
+        self._dirty = True  # force initial refresh
 
         master.rowconfigure(1, weight=1)
         master.columnconfigure(0, weight=1)
@@ -2290,7 +2707,14 @@ class WeeklyPicker:
         self._canvas.yview_scroll(-1 * (event.delta // 120), "units")
 
     def _on_tab_switched(self, event: "tk.Event[ttk.Notebook]") -> None:
-        # refresh whenever this tab becomes the visible one
+        # refresh only when this tab becomes visible AND data has changed
+        if self._manager.tabs._nb.select() == str(self._frame):
+            if self._dirty:
+                self.refresh()
+
+    def mark_dirty(self):
+        """Mark the tab as needing a refresh. Refreshes immediately if visible."""
+        self._dirty = True
         if self._manager.tabs._nb.select() == str(self._frame):
             self.refresh()
 
@@ -2404,6 +2828,7 @@ class WeeklyPicker:
             text=f"{len(campaigns)} campaign(s) this week. "
             f"{sum(v.get() for v, _c in self._rows.values())} pre-selected from your priority list."
         )
+        self._dirty = False
 
     def apply(self) -> None:
         chosen: list[str] = []
@@ -2499,6 +2924,7 @@ class GUIManager:
         self.login = LoginForm(self, main_frame)
         self.progress = CampaignProgress(self, main_frame)
         self.output = ConsoleOutput(self, main_frame)
+        self.stats = SessionStats(self, main_frame)
         self.channels = ChannelList(self, main_frame)
         # Inventory tab
         inv_frame = ttk.Frame(root_frame, padding=8)
@@ -2518,6 +2944,24 @@ class GUIManager:
         self.tabs.add_tab(help_frame, name=_("gui", "tabs", "help"))
         # clamp minimum window size (update geometry first)
         root.update_idletasks()
+        # restore saved window geometry if available
+        saved_geom = self._twitch.settings.window_geometry
+        if saved_geom:
+            try:
+                root.geometry(saved_geom)
+                root.update_idletasks()
+                # validate the window is on a visible monitor
+                x = root.winfo_rootx()
+                y = root.winfo_rooty()
+                w = root.winfo_width()
+                h = root.winfo_height()
+                screen_w = root.winfo_screenwidth()
+                screen_h = root.winfo_screenheight()
+                # check at least partially visible
+                if x + w < 0 or y + h < 0 or x > screen_w or y > screen_h:
+                    root.geometry("")  # reset to defaults
+            except tk.TclError:
+                root.geometry("")  # reset on any error
         root.minsize(width=root.winfo_reqwidth(), height=root.winfo_reqheight())
         # register logging handler
         self._handler = _TKOutputHandler(self)
@@ -2663,6 +3107,8 @@ class GUIManager:
         Requests the GUI application to close.
         The window itself will be closed in the closing sequence later.
         """
+        # save window geometry before closing
+        self._twitch.settings.window_geometry = self._root.geometry()
         self._close_requested.set()
         # notify client we're supposed to close
         self._twitch.close()
@@ -2691,6 +3137,9 @@ class GUIManager:
         self._root.focus_set()
         if sound:
             self._root.bell()
+
+    def update_stats(self):
+        self.stats.update()
 
     def set_games(self, games: set[Game]) -> None:
         self.settings.set_games(games)

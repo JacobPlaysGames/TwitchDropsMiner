@@ -23,6 +23,16 @@ class SettingsFile(TypedDict):
     enable_badges_emotes: bool
     available_drops_check: bool
     priority_mode: PriorityMode
+    window_geometry: str
+    pinned_channels: list[str]
+    blocked_channels: list[str]
+    quiet_hours_enabled: bool
+    quiet_hours_start: str
+    quiet_hours_end: str
+    sound_on_claim: bool
+    boosted_games: list[str]
+    force_watch_games: list[str]
+    disable_special_games: bool
 
 
 default_settings: SettingsFile = {
@@ -37,6 +47,16 @@ default_settings: SettingsFile = {
     "enable_badges_emotes": False,
     "available_drops_check": False,
     "priority_mode": PriorityMode.PRIORITY_ONLY,
+    "window_geometry": "",
+    "pinned_channels": [],
+    "blocked_channels": [],
+    "quiet_hours_enabled": False,
+    "quiet_hours_start": "23:00",
+    "quiet_hours_end": "07:00",
+    "sound_on_claim": False,
+    "boosted_games": [],
+    "force_watch_games": [],
+    "disable_special_games": False,
 }
 
 
@@ -61,6 +81,16 @@ class Settings:
     enable_badges_emotes: bool
     available_drops_check: bool
     priority_mode: PriorityMode
+    window_geometry: str
+    pinned_channels: list[str]
+    blocked_channels: list[str]
+    quiet_hours_enabled: bool
+    quiet_hours_start: str
+    quiet_hours_end: str
+    sound_on_claim: bool
+    boosted_games: list[str]
+    force_watch_games: list[str]
+    disable_special_games: bool
 
     PASSTHROUGH = ("_settings", "_args", "_altered")
 
@@ -95,6 +125,26 @@ class Settings:
 
     def alter(self) -> None:
         self._altered = True
+
+    def in_quiet_hours(self) -> bool:
+        """Check if current time is within quiet hours."""
+        if not self.quiet_hours_enabled:
+            return False
+        from datetime import datetime
+        now = datetime.now()
+        try:
+            start_h, start_m = map(int, self.quiet_hours_start.split(":"))
+            end_h, end_m = map(int, self.quiet_hours_end.split(":"))
+        except (ValueError, AttributeError):
+            return False
+        current_mins = now.hour * 60 + now.minute
+        start_mins = start_h * 60 + start_m
+        end_mins = end_h * 60 + end_m
+        if start_mins <= end_mins:
+            return start_mins <= current_mins < end_mins
+        else:
+            # crosses midnight (e.g. 23:00 - 07:00)
+            return current_mins >= start_mins or current_mins < end_mins
 
     def save(self, *, force: bool = False) -> None:
         if self._altered or force:

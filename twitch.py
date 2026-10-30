@@ -525,6 +525,12 @@ class Twitch:
         self._client_type: ClientInfo = ClientType.ANDROID_APP
         self._session: aiohttp.ClientSession | None = None
         self._auth_state: _AuthState = _AuthState(self)
+        # Session metrics (must be before GUI, which reads these on init)
+        self._session_start: float = time()
+        self._drops_claimed: int = 0
+        self._total_drop_minutes: int = 0
+        self._game_minutes: dict[str, int] = {}
+        self._watch_time: float = 0.0  # total seconds spent actively watching
         # GUI
         self.gui = GUIManager(self)
         # Storing and watching channels
@@ -532,6 +538,9 @@ class Twitch:
         self.watching_channel: AwaitableValue[Channel] = AwaitableValue()
         self._watching_task: asyncio.Task[None] | None = None
         self._watching_restart = asyncio.Event()
+        # GQL reload limiter
+        self._gql_reload_count: int = 0
+        self._gql_reload_max: int = 3
         # Websocket
         self.websocket = WebsocketPool(self)
         # Maintenance task
@@ -653,10 +662,22 @@ class Twitch:
         Higher numbers -> lower priority.
         MAX_INT (a really big number) signifies the lowest possible priority.
         """
-        if (
-            (game := channel.game) is None  # None when OFFLINE or no game set
-            or game not in self.wanted_games  # we don't care about the played game
-        ):
+        # pinned channels get highest priority
+        if channel.name in self.settings.pinned_channels:
+            return -2
+        if (game := channel.game) is None:
+            return MAX_INT
+        # boosted games get highest priority (after pinned channels)
+        if game.name in self.settings.boosted_games:
+            return -1
+        # force-watched games get priority after boosted but before wanted
+        if game.name in self.settings.force_watch_games:
+            return 0
+        if game not in self.wanted_games:
+            if game.is_special():
+                if self.settings.disable_special_games:
+                    return MAX_INT
+                return MAX_INT - 1
             return MAX_INT
         return self.wanted_games.index(game)
 
@@ -709,6 +730,8 @@ class Twitch:
         channels: Final[OrderedDict[int, Channel]] = self.channels
         self.change_state(State.INVENTORY_FETCH)
         while True:
+            # capture state at entry to detect race with GUI thread's change_state
+            entry_state = self._state
             if self._state is State.IDLE:
                 if self.settings.dump:
                     self.gui.close()
@@ -716,13 +739,26 @@ class Twitch:
                 self.gui.tray.change_icon("idle")
                 self.gui.status.update(_("gui", "status", "idle"))
                 self.stop_watching()
-                # clear the flag and wait until it's set again
-                self._state_change.clear()
+                # only clear the flag if the state hasn't been changed by another thread
+                if self._state is entry_state:
+                    self._state_change.clear()
             elif self._state is State.INVENTORY_FETCH:
                 self.gui.tray.change_icon("maint")
                 # ensure the websocket is running
                 await self.websocket.start()
-                await self.fetch_inventory()
+                try:
+                    await self.fetch_inventory()
+                except GQLException:
+                    self._gql_reload_count += 1
+                    if self._gql_reload_count >= self._gql_reload_max:
+                        self.print("GQL errors persist, giving up on reload.")
+                        self.change_state(State.IDLE)
+                        continue
+                    self.print(
+                        f"GQL error during inventory fetch, reloading..."
+                        f" ({self._gql_reload_count}/{self._gql_reload_max})"
+                    )
+                    raise ReloadRequest
                 self.gui.set_games(set(campaign.game for campaign in self.inventory))
                 # Save state on every inventory fetch
                 self.save()
@@ -759,9 +795,19 @@ class Twitch:
                         game not in self.wanted_games  # isn't already there
                         # and isn't excluded by list or priority mode
                         and game.name not in exclude
-                        and (not priority_only or game.name in priority)
+                        # special games are excluded when the toggle is on
+                        and not (game.is_special() and self.settings.disable_special_games)
+                        and (
+                            not priority_only
+                            or game.name in priority
+                            or game.name in self.settings.force_watch_games
+                        )
                         # and can be progressed within the next hour
-                        and campaign.can_earn_within(next_hour)
+                        # (force-watched games skip this check since eligible is forced True)
+                        and (
+                            campaign.can_earn_within(next_hour)
+                            or game.name in self.settings.force_watch_games
+                        )
                     ):
                         # non-excluded games with no priority are placed last, below priority ones
                         self.wanted_games.append(game)
@@ -832,7 +878,19 @@ class Twitch:
                 # remove all ACL channels that already exist from the other set
                 acl_channels.difference_update(new_channels)
                 # use the other set to set them online if possible
-                await self.bulk_check_online(acl_channels)
+                try:
+                    await self.bulk_check_online(acl_channels)
+                except GQLException:
+                    self._gql_reload_count += 1
+                    if self._gql_reload_count >= self._gql_reload_max:
+                        self.print("GQL errors persist, giving up on reload.")
+                        self.change_state(State.IDLE)
+                        continue
+                    self.print(
+                        f"GQL error during channel check, reloading..."
+                        f" ({self._gql_reload_count}/{self._gql_reload_max})"
+                    )
+                    raise ReloadRequest
                 # finally, add them as new channels
                 new_channels.update(acl_channels)
                 for game in no_acl:
@@ -915,8 +973,18 @@ class Twitch:
                     watching_channel,
                 )
             elif self._state is State.CHANNEL_SWITCH:
+                # reset GQL reload counter on successful progress
+                self._gql_reload_count = 0
                 if self.settings.dump:
                     self.gui.close()
+                    continue
+                # check quiet hours - pause mining during quiet hours
+                if self.settings.in_quiet_hours():
+                    self.stop_watching()
+                    self.gui.status.update(_("gui", "status", "idle"))
+                    self.print("Quiet hours active - mining paused")
+                    if self._state is entry_state:
+                        self._state_change.clear()
                     continue
                 self.gui.status.update(_("gui", "status", "switching"))
                 # Change into the selected channel, stay in the watching channel,
@@ -940,19 +1008,23 @@ class Twitch:
                     # if we have a better switch target - do so
                     self.watch(new_watching)
                     # break the state change chain by clearing the flag
-                    self._state_change.clear()
+                    # only if state hasn't been changed by another thread
+                    if self._state is entry_state:
+                        self._state_change.clear()
                 elif watching_channel is not None and self.can_watch(watching_channel):
                     # otherwise, continue watching what we had before
                     self.gui.status.update(
                         _("status", "watching").format(channel=watching_channel.name)
                     )
                     # break the state change chain by clearing the flag
-                    self._state_change.clear()
+                    # only if state hasn't been changed by another thread
+                    if self._state is entry_state:
+                        self._state_change.clear()
                 else:
                     # not watching anything and there isn't anything to watch either
                     self.print(_("status", "no_channel"))
                     self.change_state(State.IDLE)
-                del new_watching, selected_channel, watching_channel
+                del new_watching, selected_channel, watching_channel, entry_state
             elif self._state is State.RESTART:
                 raise ReloadRequest()
             elif self._state is State.EXIT:
@@ -1073,6 +1145,9 @@ class Twitch:
         # exit early if stream is offline
         if not channel.online:
             return False
+        # block blacklisted channels
+        if channel.name in self.settings.blocked_channels:
+            return False
         for campaign in self.inventory:
             if (
                 campaign.can_earn(channel)  # let the campaign do the "special games" check
@@ -1082,8 +1157,17 @@ class Twitch:
                     and channel.drops_enabled
                     and channel.game in self.wanted_games
                     # let the campaign ignore all channel-related checks
-                    or campaign.game.is_special()
+                    or campaign.game.is_special() and not self.settings.disable_special_games
                 )
+            ):
+                return True
+            # force-watched games: allow watching even if no drop is currently active
+            if (
+                campaign.game.name in self.settings.force_watch_games
+                and campaign.eligible
+                and campaign.active
+                and channel.game is not None
+                and channel.game == campaign.game
             ):
                 return True
         return False
@@ -1108,6 +1192,7 @@ class Twitch:
         )
 
     def watch(self, channel: Channel, *, update_status: bool = True):
+        self._watch_start = time()
         self.gui.tray.change_icon("active")
         self.gui.channels.set_watching(channel)
         self.watching_channel.set(channel)
@@ -1117,6 +1202,9 @@ class Twitch:
             self.gui.status.update(status_text)
 
     def stop_watching(self):
+        if hasattr(self, '_watch_start') and self._watch_start is not None:
+            self._watch_time += time() - self._watch_start
+            self._watch_start = None
         self.gui.clear_drop()
         self.watching_channel.clear()
         self.gui.channels.clear_watching()
@@ -1190,7 +1278,19 @@ class Twitch:
         if stream_before is None:
             if stream_after is not None:
                 # Channel going ONLINE
-                if self.should_switch(channel):
+                # Don't auto-switch if the user has manually selected a channel in the GUI
+                watching = self.watching_channel.get_with_default(None)
+                selected = self.gui.channels.get_selection()
+                if (
+                    watching is not None
+                    and selected is not None
+                    and watching == selected
+                ):
+                    logger.info(
+                        f"{channel.name} goes ONLINE "
+                        f"(skipping auto-switch, user override active)"
+                    )
+                elif self.should_switch(channel):
                     # we can watch the channel, and we should
                     self.print(_("status", "goes_online").format(channel=channel.name))
                     self.watch(channel)
@@ -1566,6 +1666,7 @@ class Twitch:
 
         self._drops.clear()
         self.gui.inv.clear()
+        old_campaign_ids = set(self._campaigns.keys())
         self.inventory.clear()
         self._mnt_triggers.clear()
         switch_triggers: set[datetime] = set()
@@ -1580,6 +1681,13 @@ class Twitch:
         # re-render the "This Week" tab now that inventory (incl. account-link
         # status) is fresh; it doesn't need the CDN images loaded below
         self.gui.weekly.refresh()
+        # notify user about new campaigns
+        new_campaign_ids = set(self._campaigns.keys()) - old_campaign_ids
+        for cid in new_campaign_ids:
+            c = self._campaigns[cid]
+            if c.active and c.eligible and c.required_minutes > 0:
+                notify_text = f"{c.game.name}: {c.name} ({c.total_drops} drops, {c.required_minutes} min)"
+                self.gui.tray.notify(notify_text, "New Drop Campaign Available")
         # concurrently add the campaigns into the GUI
         # NOTE: this fetches pictures from the CDN, so might be slow without a cache
         status_update(

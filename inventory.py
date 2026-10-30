@@ -179,6 +179,17 @@ class BaseDrop:
                 _("status", "claimed_drop").format(drop=claim_text.replace('\n', ' '))
             )
             self._twitch.gui.tray.notify(claim_text, _("gui", "tray", "notification_title"))
+            # update session metrics
+            self._twitch._drops_claimed += 1
+            self._twitch._total_drop_minutes += self.required_minutes
+            game_name = self.campaign.game.name
+            self._twitch._game_minutes[game_name] = (
+                self._twitch._game_minutes.get(game_name, 0) + self.required_minutes
+            )
+            self._twitch.gui.update_stats()
+            # optional sound on claim
+            if self._twitch.settings.sound_on_claim:
+                self._twitch.gui.grab_attention(sound=True)
         else:
             logger.error(f"Drop claim has potentially failed! Drop ID: {self.id}")
         return result
@@ -393,6 +404,8 @@ class DropsCampaign:
 
     @property
     def eligible(self) -> bool:
+        if self.game.name in self._twitch.settings.force_watch_games:
+            return True
         if self.has_badge_or_emote:
             return self._twitch.settings.enable_badges_emotes
         return self.linked
@@ -455,13 +468,13 @@ class DropsCampaign:
                 channel is None or (  # channel isn't specified,
                     # or there's no ACL, or the channel is in the ACL
                     (not self.allowed_channels or channel in self.allowed_channels)
-                    # and the channel is live and playing the campaign's game,
-                    # or this campaign can be earned anywhere (special game)
-                    and (
-                        ignore_channel_status
-                        or channel.game is not None and channel.game == self.game
-                        or self.game.is_special()
-                    )
+                        # and the channel is live and playing the campaign's game,
+                        # or this campaign can be earned anywhere (special game)
+                        and (
+                            ignore_channel_status
+                            or channel.game is not None and channel.game == self.game
+                            or self.game.is_special() and not self._twitch.settings.disable_special_games
+                        )
                 )
             )
         )
