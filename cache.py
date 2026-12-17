@@ -17,7 +17,7 @@ from PIL.ImageTk import PhotoImage
 if TYPE_CHECKING:
     from gui import GUIManager
     from PIL.Image import Image
-    from typing_extensions import TypeAlias
+    from typing_extensions import NotRequired, TypeAlias
 
 
 ImageHash = NewType("ImageHash", str)
@@ -27,6 +27,7 @@ ImageSize: TypeAlias = "tuple[int, int]"
 class ExpiringHash(TypedDict):
     hash: ImageHash
     expires: datetime
+    fallback: NotRequired[bool]
 
 
 Hashes = Dict[URLType, ExpiringHash]
@@ -106,8 +107,12 @@ class ImageCache:
         entry = self._hashes.get(url)
         if entry is None:
             return None
+        if datetime.now(timezone.utc) >= entry["expires"]:
+            del self._hashes[url]
+            return None
         img_hash = entry["hash"]
-        entry["expires"] = self._new_expires()
+        lifetime = self.FALLBACK_LIFETIME if entry.get("fallback", False) else None
+        entry["expires"] = self._new_expires(lifetime)
         image: Image | None = self._images.get(img_hash)
         if image is None:
             try:
@@ -142,7 +147,8 @@ class ImageCache:
             "hash": img_hash,
             "expires": self._new_expires(
                 self.FALLBACK_LIFETIME if is_fallback else None
-            )
+            ),
+            "fallback": is_fallback,
         }
         return image, img_hash
 
