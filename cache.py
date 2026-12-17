@@ -126,7 +126,8 @@ class ImageCache:
                 self._images[img_hash] = image = loaded
             except (FileNotFoundError, Image_module.UnidentifiedImageError, OSError):
                 return None
-        entry["expires"] = self._new_expires(fallback=bool(entry.get("fallback")))
+        if not entry.get("fallback", False):
+            entry["expires"] = self._new_expires()
         return image, img_hash
 
     async def _fetch(self, url: URLType) -> tuple[Image, ImageHash]:

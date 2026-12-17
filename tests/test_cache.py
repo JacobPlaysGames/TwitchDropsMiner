@@ -93,7 +93,7 @@ class ImageCacheTests(unittest.IsolatedAsyncioTestCase):
         remaining = image_cache._hashes[URL]["expires"] - datetime.now(timezone.utc)
         self.assertGreater(remaining, timedelta(days=6))
 
-    async def test_fallback_uses_short_lifetime_on_fetch_and_hit(self) -> None:
+    async def test_fallback_uses_short_lifetime_and_hit_does_not_extend(self) -> None:
         twitch = _FakeTwitch(404)
         image_cache = self._make_cache(twitch)
 
@@ -104,11 +104,12 @@ class ImageCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(entry["fallback"])
         self._assert_fallback_lifetime(entry)
 
-        entry["expires"] = datetime.now(timezone.utc) + timedelta(minutes=5)
+        pinned_expires = datetime.now(timezone.utc) + timedelta(minutes=5)
+        entry["expires"] = pinned_expires
         await image_cache.get(URL)
 
         self.assertEqual(twitch.requests, 1)
-        self._assert_fallback_lifetime(entry)
+        self.assertEqual(entry["expires"], pinned_expires)
 
     def _assert_fallback_lifetime(self, entry: cache.ExpiringHash) -> None:
         remaining = entry["expires"] - datetime.now(timezone.utc)
