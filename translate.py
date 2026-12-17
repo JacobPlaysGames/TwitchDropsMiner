@@ -62,6 +62,7 @@ class GUIStatus(TypedDict):
 class GUITabs(TypedDict):
     main: str
     inventory: str
+    claimed: str
     settings: str
     help: str
 
@@ -157,6 +158,22 @@ class GUIInventory(TypedDict):
     minutes_progress: str
 
 
+class GUIClaimedHeadings(TypedDict):
+    claimed_at: str
+    game: str
+    campaign: str
+    drop: str
+    rewards: str
+
+
+class GUIClaimed(TypedDict):
+    name: str
+    unknown_time: str
+    empty: str
+    summary: str
+    headings: GUIClaimedHeadings
+
+
 class GUISettingsGeneral(TypedDict):
     name: str
     autostart: str
@@ -222,6 +239,7 @@ class GUIMessages(TypedDict):
     progress: GUIProgress
     channels: GUIChannels
     inventory: GUIInventory
+    claimed: GUIClaimed
     settings: GUISettings
     help: GUIHelp
 
@@ -294,8 +312,22 @@ default_translation: Translation = {
         "tabs": {
             "main": "Main",
             "inventory": "Inventory",
+            "claimed": "Claimed",
             "settings": "Settings",
             "help": "Help",
+        },
+        "claimed": {
+            "name": "Claimed Drops",
+            "unknown_time": "unknown",
+            "empty": "No claimed drops recorded yet.",
+            "summary": "{count} claimed drop(s) across {games} game(s).",
+            "headings": {
+                "claimed_at": "Claimed",
+                "game": "Game",
+                "campaign": "Campaign",
+                "drop": "Drop",
+                "rewards": "Reward",
+            },
         },
         "tray": {
             "notification_title": "Mined Drop",

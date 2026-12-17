@@ -662,9 +662,6 @@ class Twitch:
         Higher numbers -> lower priority.
         MAX_INT (a really big number) signifies the lowest possible priority.
         """
-        # pinned channels get highest priority
-        if channel.name in self.settings.pinned_channels:
-            return -2
         if (game := channel.game) is None:
             return MAX_INT
         # boosted games get highest priority (after pinned channels)
@@ -680,6 +677,16 @@ class Twitch:
                 return MAX_INT - 1
             return MAX_INT
         return self.wanted_games.index(game)
+
+    def is_pinned(self, channel: Channel) -> bool:
+        """
+        Pinned channels only win against other channels streaming the same game -
+        they don't outrank the game priority list itself.
+        """
+        return channel.matches_any(self.settings.pinned_channels)
+
+    def _priority_key(self, channel: Channel) -> tuple[int, bool]:
+        return self.get_priority(channel), not self.is_pinned(channel)
 
     @staticmethod
     def _viewers_key(channel: Channel) -> int:
@@ -904,7 +911,7 @@ class Twitch:
                     new_channels, key=self._viewers_key, reverse=True
                 )
                 ordered_channels.sort(key=lambda ch: ch.acl_based, reverse=True)
-                ordered_channels.sort(key=self.get_priority)
+                ordered_channels.sort(key=self._priority_key)
                 # ensure that we won't end up with more channels than we can handle
                 # NOTE: we trim from the end because that's where the non-priority,
                 # offline (or online but low viewers) channels end up
@@ -999,7 +1006,7 @@ class Twitch:
                     # for a switch (including the watching one)
                     # NOTE: we need to sort the channels every time because one channel
                     # can end up streaming any game - channels aren't game-tied
-                    for channel in sorted(channels.values(), key=self.get_priority):
+                    for channel in sorted(channels.values(), key=self._priority_key):
                         if self.should_switch(channel):
                             new_watching = channel
                             break
@@ -1146,7 +1153,7 @@ class Twitch:
         if not channel.online:
             return False
         # block blacklisted channels
-        if channel.name in self.settings.blocked_channels:
+        if channel.matches_any(self.settings.blocked_channels):
             return False
         for campaign in self.inventory:
             if (
@@ -1183,13 +1190,15 @@ class Twitch:
             return True
         channel_order = self.get_priority(channel)
         watching_order = self.get_priority(watching_channel)
-        return (
+        if channel_order != watching_order:
             # this channel's game is higher order than the watching one's
-            channel_order < watching_order
-            or channel_order == watching_order  # or the order is the same
-            # and this channel is ACL-based and the watching channel isn't
-            and channel.acl_based > watching_channel.acl_based
-        )
+            return channel_order < watching_order
+        if channel.game == watching_channel.game:
+            # same game: prefer a pinned channel over a regular one
+            if self.is_pinned(channel) != self.is_pinned(watching_channel):
+                return self.is_pinned(channel)
+        # otherwise, prefer an ACL-based channel over a regular one
+        return channel.acl_based > watching_channel.acl_based
 
     def watch(self, channel: Channel, *, update_status: bool = True):
         self._watch_start = time()
@@ -1665,7 +1674,7 @@ class Twitch:
         campaigns.sort(key=lambda c: c.eligible, reverse=True)
 
         self._drops.clear()
-        self.gui.inv.clear()
+        self.gui.inv.begin_refresh()
         old_campaign_ids = set(self._campaigns.keys())
         self.inventory.clear()
         self._mnt_triggers.clear()
@@ -1713,6 +1722,8 @@ class Twitch:
             for task in add_campaign_tasks:
                 task.cancel()
             raise
+        # remove the rows of campaigns that are gone from the inventory
+        self.gui.inv.finish_refresh()
         self._mnt_triggers.extend(sorted(switch_triggers))
         # trim out all triggers that we're already past
         now = datetime.now(timezone.utc)

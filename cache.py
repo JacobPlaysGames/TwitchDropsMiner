@@ -35,6 +35,8 @@ default_database: Hashes = {}
 
 class ImageCache:
     LIFETIME = timedelta(days=7)
+    # how many images can be downloaded at the same time
+    MAX_CONCURRENT_FETCHES = 8
 
     def __init__(self, manager: GUIManager) -> None:
         self._root = manager._root
@@ -50,7 +52,10 @@ class ImageCache:
             self._hashes = default_database.copy()
         self._images: dict[ImageHash, Image] = {}
         self._photos: dict[tuple[ImageHash, ImageSize], PhotoImage] = {}
-        self._lock = asyncio.Lock()
+        # one lock per URL, so concurrent requests for the same image only fetch it once,
+        # while requests for different images don't wait for each other
+        self._fetch_locks: dict[URLType, asyncio.Lock] = {}
+        self._fetch_slots = asyncio.Semaphore(self.MAX_CONCURRENT_FETCHES)
         self._altered: bool = False
         # cleanup the URLs
         hash_counts: dict[ImageHash, int] = {}
@@ -92,38 +97,63 @@ class ImageCache:
         bits = ''.join('1' if px >= avg_pixel else '0' for px in pixel_data)
         return ImageHash(f"{int(bits, 2):x}.png")
 
-    async def get(self, url: URLType, size: ImageSize | None = None) -> PhotoImage:
-        async with self._lock:
+    def _cached(self, url: URLType) -> tuple[Image, ImageHash] | None:
+        """
+        Returns the image from memory or the disk cache, or None if it has to be fetched.
+        """
+        entry = self._hashes.get(url)
+        if entry is None:
+            return None
+        img_hash = entry["hash"]
+        entry["expires"] = self._new_expires()
+        image: Image | None = self._images.get(img_hash)
+        if image is None:
+            try:
+                loaded = Image_module.open(CACHE_PATH / img_hash)
+                loaded.load()  # force full decode so broken data is caught here
+                self._images[img_hash] = image = loaded
+            except (FileNotFoundError, Image_module.UnidentifiedImageError, OSError):
+                return None
+        return image, img_hash
+
+    async def _fetch(self, url: URLType) -> tuple[Image, ImageHash]:
+        """
+        Downloads an image, then stores it in the memory and disk caches.
+        """
+        async with self._fetch_slots:
             image: Image | None = None
-            if url in self._hashes:
-                img_hash = self._hashes[url]["hash"]
-                self._hashes[url]["expires"] = self._new_expires()
-                if img_hash in self._images:
-                    image = self._images[img_hash]
+            try:
+                async with self._twitch.request("GET", url) as response:
+                    if response.status != 404:
+                        image = Image_module.open(io.BytesIO(await response.read()))
+                        image.load()  # decode while the response buffer is still around
+            except Exception:
+                pass
+        if image is None:
+            # use a blank white image as a fallback
+            image = Image_module.new("RGB", (10, 10), (255, 255, 255))
+        img_hash = self._hash(image)
+        self._images[img_hash] = image
+        image.save(CACHE_PATH / img_hash)
+        self._hashes[url] = {
+            "hash": img_hash,
+            "expires": self._new_expires()
+        }
+        return image, img_hash
+
+    async def get(self, url: URLType, size: ImageSize | None = None) -> PhotoImage:
+        cached = self._cached(url)
+        if cached is not None:
+            image, img_hash = cached
+        else:
+            # concurrent requests for the same image share a single download
+            lock = self._fetch_locks.setdefault(url, asyncio.Lock())
+            async with lock:
+                cached = self._cached(url)  # another task may have fetched it meanwhile
+                if cached is not None:
+                    image, img_hash = cached
                 else:
-                    try:
-                        loaded = Image_module.open(CACHE_PATH / img_hash)
-                        loaded.load()  # force full decode so broken data is caught here
-                        self._images[img_hash] = image = loaded
-                    except (FileNotFoundError, Image_module.UnidentifiedImageError, OSError):
-                        pass
-            if image is None:
-                try:
-                    async with self._twitch.request("GET", url) as response:
-                        if response.status != 404:
-                            image = Image_module.open(io.BytesIO(await response.read()))
-                except Exception:
-                    pass
-                if image is None:
-                    # use a blank white image as a fallback
-                    image = Image_module.new("RGB", (10, 10), (255, 255, 255))
-                img_hash = self._hash(image)
-                self._images[img_hash] = image
-                image.save(CACHE_PATH / img_hash)
-                self._hashes[url] = {
-                    "hash": img_hash,
-                    "expires": self._new_expires()
-                }
+                    image, img_hash = await self._fetch(url)
         # NOTE: If self._hashes ever stops being updated in both above if cases,
         # this will need to be moved
         self._altered = True

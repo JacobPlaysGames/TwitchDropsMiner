@@ -4,6 +4,8 @@ from __future__ import annotations
 import sys
 import platform
 import fnmatch
+import shutil
+import zipfile
 from pathlib import Path
 from collections import abc
 from traceback import format_exc
@@ -57,6 +59,33 @@ for source_path, dest_path, required in to_add:
         datas.append((source_path, dest_path))
     elif required:
         raise FileNotFoundError(str(source_path))
+
+# Tcl/Tk 9 (shipped by Python 3.14+ on Windows) keeps its script libraries in zip
+# archives mounted through zipfs. PyInstaller probes those paths with os.path.exists,
+# gets nothing, and bundles no Tcl data - the Tk runtime hook then aborts at startup
+# with "Tcl data directory ... not found". Extract the archives so the bundle has real
+# _tcl_data/_tk_data directories, matching the layout the runtime hook expects.
+if sys.platform == "win32":
+    from PyInstaller.utils.hooks.tcl_tk import tcltk_info
+
+    if not tcltk_info.data_files:
+        stage = Path("build", "tcl9_data")
+        for zip_pattern, inner_dir, root_name in (
+            ("libtcl*.zip", "tcl_library", "_tcl_data"),
+            ("libtk*.zip", "tk_library", "_tk_data"),
+        ):
+            zip_paths = sorted(Path(sys.base_prefix, "tcl").glob(zip_pattern))
+            if not zip_paths:
+                continue
+            with zipfile.ZipFile(zip_paths[-1]) as archive:
+                for member in archive.namelist():
+                    if not member.startswith(f"{inner_dir}/") or member.endswith("/"):
+                        continue
+                    target = stage.joinpath(root_name, member[len(inner_dir) + 1 :])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(member) as source, target.open("wb") as dest:
+                        shutil.copyfileobj(source, dest)
+                    datas.append((target, root_name))
 
 hooksconfig: dict[str, Any] = {}
 binaries: list[tuple[Path, str]] = []

@@ -7,7 +7,7 @@ import asyncio
 import logging
 from base64 import b64encode
 from functools import cached_property
-from typing import Any, SupportsInt, cast, TYPE_CHECKING
+from typing import Any, Iterable, SupportsInt, cast, TYPE_CHECKING
 
 import aiohttp
 from yarl import URL
@@ -233,6 +233,17 @@ class Channel:
             return self._display_name
         return self._login
 
+    def matches_any(self, names: Iterable[str]) -> bool:
+        """
+        Checks if this channel's display name or login appears in `names`.
+        Both are compared case-insensitively, so hand-written settings entries
+        and channels that changed their display name keep matching.
+        """
+        candidates = {self._login.casefold()}
+        if self._display_name is not None:
+            candidates.add(self._display_name.casefold())
+        return any(name.casefold() in candidates for name in names)
+
     @property
     def url(self) -> URLType:
         return URLType(f"{self._twitch._client_type.CLIENT_URL}/{self._login}")
@@ -286,6 +297,13 @@ class Channel:
 
     @property
     def drops_enabled(self) -> bool:
+        # ACL-based channels come from a campaign's allowed channel list, so for that
+        # campaign their drops are enabled by definition. Twitch's per-channel
+        # AvailableDrops query can't be trusted for them: it sometimes reports only
+        # an unrelated special-event promo, which would otherwise mark every ACL
+        # channel as drop-less and leave nothing to mine.
+        if self.acl_based:
+            return True
         if self._stream is not None:
             return self._stream.drops_enabled
         return False

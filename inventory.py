@@ -68,6 +68,10 @@ class BaseDrop:
         self.ends_at: datetime = timestamp(data["endAt"])
         self.claim_id: str | None = None
         self.is_claimed: bool = False
+        # benefit edge id -> time Twitch awarded it, used for the claim timeline
+        self._claimed_benefits: dict[str, datetime] = claimed_benefits
+        # set on a fresh claim, before Twitch reports the award time
+        self._claim_time: datetime | None = None
         if "self" in data:
             self.claim_id = data["self"]["dropInstanceID"]
             self.is_claimed = data["self"]["isClaimed"]
@@ -164,10 +168,27 @@ class BaseDrop:
     def rewards_text(self, delim: str = ", ") -> str:
         return delim.join(benefit.name for benefit in self.benefits)
 
+    @property
+    def claimed_at(self) -> datetime | None:
+        """
+        When this drop's benefits were awarded, if Twitch still reports them.
+        Twitch only provides per-benefit award timestamps, so the latest one wins.
+        """
+        awarded = [
+            self._claimed_benefits[benefit.id]
+            for benefit in self.benefits
+            if benefit.id in self._claimed_benefits
+        ]
+        if awarded:
+            return max(awarded)
+        # Twitch only reports the award time on the next inventory fetch
+        return self._claim_time
+
     async def claim(self) -> bool:
         result = await self._claim()
         if result:
             self.is_claimed = result
+            self._claim_time = datetime.now(timezone.utc)
             claim_text = (
                 f"{self.campaign.game.name}\n"
                 f"{self.rewards_text()} "

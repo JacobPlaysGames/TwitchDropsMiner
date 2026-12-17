@@ -38,6 +38,7 @@ from translate import _
 from cache import ImageCache
 from exceptions import MinerException, ExitRequest
 from utils import resource_path, set_root_icon, webopen, task_wrapper, Game, _T
+from utils import json_load, json_save
 from constants import (
     MAX_INT,
     SELF_PATH,
@@ -45,6 +46,7 @@ from constants import (
     SCRIPTS_PATH,
     WINDOW_TITLE,
     LOGGING_LEVELS,
+    CLAIMS_PATH,
     MAX_WEBSOCKETS,
     WS_TOPICS_LIMIT,
     OUTPUT_FORMATTER,
@@ -991,6 +993,18 @@ class _Buttons(TypedDict):
     switch: ttk.Button
 
 
+def toggle_channel_in(names: list[str], channel: Channel) -> None:
+    """
+    Toggles a channel into or out of a settings list of channel names.
+    Existing entries match on either the display name or the login, so an entry
+    added by hand (or one using the channel's old display name) gets removed too.
+    """
+    remaining = [name for name in names if not channel.matches_any([name])]
+    if len(remaining) == len(names):
+        remaining.append(channel.name)
+    names[:] = remaining
+
+
 class ChannelList:
     def __init__(self, manager: GUIManager, master: ttk.Widget):
         self._manager = manager
@@ -1251,22 +1265,14 @@ class ChannelList:
         if channel is None:
             return
         settings = self._manager._twitch.settings
-        name = channel.name
-        if name in settings.pinned_channels:
-            settings.pinned_channels.remove(name)
-        else:
-            settings.pinned_channels.append(name)
+        toggle_channel_in(settings.pinned_channels, channel)
 
     def _block_channel(self):
         channel = self.get_selection()
         if channel is None:
             return
         settings = self._manager._twitch.settings
-        name = channel.name
-        if name in settings.blocked_channels:
-            settings.blocked_channels.remove(name)
-        else:
-            settings.blocked_channels.append(name)
+        toggle_channel_in(settings.blocked_channels, channel)
 
 
 class TrayIcon:
@@ -1421,6 +1427,9 @@ class Notebook:
 class CampaignDisplay(TypedDict):
     frame: ttk.Frame
     status: ttk.Label
+    campaign: DropsCampaign
+    drop_ids: tuple[str, ...]
+    eligible: bool
 
 
 class InventoryOverview:
@@ -1436,7 +1445,9 @@ class InventoryOverview:
             "upcoming": IntVar(master, 1),
             "expired": IntVar(master, 0),
             "excluded": IntVar(master, 0),
-            "finished": IntVar(master, 0),
+            # keep completed campaigns listed, otherwise the tab empties out as
+            # soon as everything on the priority list has been claimed
+            "finished": IntVar(master, 1),
         }
         manager.tabs.add_view_event(self._on_tab_switched)
         # Filtering options
@@ -1450,7 +1461,7 @@ class InventoryOverview:
         ).grid(column=0, row=0)
         icolumn = 0
         ttk.Checkbutton(
-            filter_frame, variable=self._filters["not_linked"]
+            filter_frame, variable=self._filters["not_linked"], command=self.refresh
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Label(
             filter_frame,
@@ -1458,7 +1469,7 @@ class InventoryOverview:
             padding=(0, 0, LABEL_SPACING, 0),
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Checkbutton(
-            filter_frame, variable=self._filters["upcoming"]
+            filter_frame, variable=self._filters["upcoming"], command=self.refresh
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Label(
             filter_frame,
@@ -1466,7 +1477,7 @@ class InventoryOverview:
             padding=(0, 0, LABEL_SPACING, 0),
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Checkbutton(
-            filter_frame, variable=self._filters["expired"]
+            filter_frame, variable=self._filters["expired"], command=self.refresh
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Label(
             filter_frame,
@@ -1474,7 +1485,7 @@ class InventoryOverview:
             padding=(0, 0, LABEL_SPACING, 0),
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Checkbutton(
-            filter_frame, variable=self._filters["excluded"]
+            filter_frame, variable=self._filters["excluded"], command=self.refresh
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Label(
             filter_frame,
@@ -1482,7 +1493,7 @@ class InventoryOverview:
             padding=(0, 0, LABEL_SPACING, 0),
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Checkbutton(
-            filter_frame, variable=self._filters["finished"]
+            filter_frame, variable=self._filters["finished"], command=self.refresh
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Label(
             filter_frame,
@@ -1493,7 +1504,7 @@ class InventoryOverview:
             filter_frame, text=_("gui", "inventory", "filter", "refresh"), command=self.refresh
         ).grid(column=(icolumn := icolumn + 1), row=0)
         # Inventory view
-        self._canvas = tk.Canvas(master, scrollregion=(0, 0, 0, 0))
+        self._canvas = tk.Canvas(master, scrollregion=(0, 0, 0, 0), yscrollincrement=1)
         self._canvas.grid(column=0, row=1, sticky="nsew")
         master.rowconfigure(1, weight=1)
         master.columnconfigure(0, weight=1)
@@ -1504,13 +1515,15 @@ class InventoryOverview:
         self._canvas.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
         self._canvas.bind("<Configure>", self._canvas_update)
         self._main_frame = ttk.Frame(self._canvas)
-        self._canvas.bind(
-            "<Enter>", lambda e: self._canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-        )
-        self._canvas.bind("<Leave>", lambda e: self._canvas.unbind_all("<MouseWheel>"))
+        self._canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self._main_frame.bind("<MouseWheel>", self._on_mousewheel)
         self._canvas.create_window(0, 0, anchor="nw", window=self._main_frame)
-        self._campaigns: dict[DropsCampaign, CampaignDisplay] = {}
+        self._wheel_delta: int = 0
+        self._campaigns: dict[str, CampaignDisplay] = {}
         self._drops: dict[str, ttk.Label] = {}
+        # campaign ids seen during the inventory refresh currently in progress
+        self._refresh_seen: set[str] | None = None
+        self._next_row: int = 0
 
     def configure_theme(self, *, bg: str):
         # Canvas background needs manual control
@@ -1518,7 +1531,7 @@ class InventoryOverview:
 
     def _update_visibility(self, campaign: DropsCampaign):
         # True if the campaign is supposed to show, False makes it hidden.
-        frame = self._campaigns[campaign]["frame"]
+        frame = self._campaigns[campaign.id]["frame"]
         not_linked = bool(self._filters["not_linked"].get())
         expired = bool(self._filters["expired"].get())
         excluded = bool(self._filters["excluded"].get())
@@ -1530,9 +1543,10 @@ class InventoryOverview:
             and (not_linked or campaign.eligible)
             and (campaign.active or upcoming and campaign.upcoming or expired and campaign.expired)
             and (
-                excluded or (
+                excluded
+                or (
                     campaign.game.name not in self._settings.exclude
-                    and not priority_only or campaign.game.name in self._settings.priority
+                    and (not priority_only or campaign.game.name in self._settings.priority)
                 )
             )
             and (finished or not campaign.finished)
@@ -1559,11 +1573,11 @@ class InventoryOverview:
         return (status_text, status_color)
 
     def refresh(self):
-        for campaign in self._campaigns:
+        for record in self._campaigns.values():
+            campaign = record["campaign"]
             # status
-            status_label = self._campaigns[campaign]["status"]
             status_text, status_color = self.get_status(campaign)
-            status_label.config(text=status_text, foreground=status_color)
+            record["status"].config(text=status_text, foreground=status_color)
             # visibility
             self._update_visibility(campaign)
         self._canvas_update()
@@ -1577,7 +1591,20 @@ class InventoryOverview:
     def _do_canvas_update(self):
         self._canvas_after_id = None
         self._canvas.update_idletasks()
-        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        bbox = self._canvas.bbox("all")
+        if bbox is None:
+            return
+        try:
+            current = tuple(
+                int(float(v))
+                for v in self._canvas.tk.splitlist(self._canvas.cget("scrollregion"))
+            )
+        except (ValueError, tk.TclError):
+            current = None
+        # only touch the scrollregion when it actually changed; reconfiguring it
+        # needlessly makes the view jump while scrolling
+        if current != bbox:
+            self._canvas.configure(scrollregion=bbox)
 
     def _toggle_boost(self, game_name: str):
         if game_name in self._settings.boosted_games:
@@ -1603,18 +1630,53 @@ class InventoryOverview:
         self._settings.alter()
         self._manager._twitch.change_state(State.INVENTORY_FETCH)
 
+    def _bind_mousewheel(self, widget: tk.Misc) -> None:
+        # bind on every child too, so the wheel works anywhere over the campaign
+        # cards and not only on the empty canvas background
+        widget.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        for child in widget.winfo_children():
+            self._bind_mousewheel(child)
+
     def _on_mousewheel(self, event: tk.Event[tk.Misc]):
-        delta = -1 if event.delta > 0 else 1
+        if not event.delta:
+            return
+        # accumulate partial notches, so touchpads scroll smoothly instead of jumping
+        self._wheel_delta += event.delta
+        notches = int(self._wheel_delta / 120)
+        if not notches:
+            return
+        self._wheel_delta -= notches * 120
         state: int = event.state if isinstance(event.state, int) else 0
         if state & 1:
-            scroll = self._canvas.xview_scroll
+            self._canvas.xview_scroll(-notches, "units")
         else:
-            scroll = self._canvas.yview_scroll
-        scroll(delta, "units")
+            self._canvas.yview_scroll(-notches * 60, "units")
 
     async def add_campaign(self, campaign: DropsCampaign) -> None:
+        if self._refresh_seen is not None:
+            self._refresh_seen.add(campaign.id)
+        drop_ids = tuple(drop.id for drop in campaign.drops)
+        existing = self._campaigns.get(campaign.id)
+        if (
+            existing is not None
+            and existing["drop_ids"] == drop_ids
+            and existing["eligible"] == campaign.eligible
+        ):
+            # nothing structural changed: keep the widgets, refresh the texts only
+            existing["campaign"] = campaign
+            status_text, status_color = self.get_status(campaign)
+            existing["status"].config(text=status_text, foreground=status_color)
+            for drop in campaign.drops:
+                label = self._drops.get(drop.id)
+                if label is not None:
+                    self.update_progress(drop, label)
+            self._update_visibility(campaign)
+            return
+        if existing is not None:
+            # this campaign's drops or linking changed - rebuild this row alone
+            self._remove_campaign(campaign.id)
         campaign_frame = ttk.Frame(self._main_frame, relief="ridge", borderwidth=1, padding=4)
-        campaign_frame.grid(column=0, row=len(self._campaigns), sticky="nsew", pady=3)
+        campaign_frame.grid(column=0, row=self._take_row(), sticky="nsew", pady=3)
         campaign_frame.rowconfigure(4, weight=1)
         campaign_frame.columnconfigure(0, weight=0)
         campaign_frame.columnconfigure(1, weight=1)
@@ -1655,11 +1717,14 @@ class InventoryOverview:
         )
         status_label.grid(column=1, row=1, sticky="w", padx=4)
         # NOTE: We have to save the campaign's frame and status before any awaits happen,
-        # otherwise the len(self._campaigns) call may overwrite an existing frame,
+        # otherwise the row allocation may overwrite an existing frame,
         # if the campaigns are added concurrently.
-        self._campaigns[campaign] = {
+        self._campaigns[campaign.id] = {
             "frame": campaign_frame,
             "status": status_label,
+            "campaign": campaign,
+            "drop_ids": drop_ids,
+            "eligible": campaign.eligible,
         }
         # Starts / Ends
         MouseOverLabel(
@@ -1738,15 +1803,57 @@ class InventoryOverview:
             self._drops[drop.id] = label = ttk.Label(drop_frame, justify=tk.CENTER)
             self.update_progress(drop, label)
             label.grid(column=0, row=1)
-        if self._manager.tabs.current_tab() == 1:
-            self._update_visibility(campaign)
-            self._canvas_update()
+        # apply the filters right away, no matter which tab is currently visible,
+        # so rows never sit on screen unfiltered until the next refresh
+        self._bind_mousewheel(campaign_frame)
+        self._update_visibility(campaign)
+        self._canvas_update()
+
+    def _take_row(self) -> int:
+        row = self._next_row
+        self._next_row += 1
+        return row
+
+    def begin_refresh(self) -> None:
+        """
+        Starts an inventory refresh. Every row that isn't re-added before the matching
+        `finish_refresh()` call gets removed, which lets unchanged campaigns be updated
+        in place instead of being destroyed and rebuilt from scratch.
+        """
+        self._refresh_seen = set()
+
+    def finish_refresh(self) -> None:
+        seen, self._refresh_seen = self._refresh_seen, None
+        if seen is None:
+            return
+        for campaign_id in list(self._campaigns):
+            if campaign_id not in seen:
+                self._remove_campaign(campaign_id)
+        # re-grid the remaining rows, so removed campaigns don't leave gaps
+        for row, record in enumerate(self._campaigns.values()):
+            record["frame"].grid_configure(row=row)
+        # re-apply the filters afterwards: grid_configure re-maps widgets hidden
+        # with grid_remove(), which would put filtered-out rows back on screen
+        for record in self._campaigns.values():
+            self._update_visibility(record["campaign"])
+        self._next_row = len(self._campaigns)
+        self._canvas_update()
+
+    def _remove_campaign(self, campaign_id: str) -> None:
+        record = self._campaigns.pop(campaign_id, None)
+        if record is None:
+            return
+        for drop_id in record["drop_ids"]:
+            self._drops.pop(drop_id, None)
+        record["frame"].destroy()
 
     def clear(self) -> None:
         for child in self._main_frame.winfo_children():
             child.destroy()
         self._drops.clear()
         self._campaigns.clear()
+        self._refresh_seen = None
+        self._next_row = 0
 
     def update_progress(self, drop: TimedDrop, label: ttk.Label) -> None:
         progress_text: str
@@ -2851,6 +2958,133 @@ class WeeklyPicker:
         self._manager._twitch.change_state(State.INVENTORY_FETCH)
 
 
+class ClaimedTimeline:
+    """
+    Chronological view of the drops that have already been claimed, newest first.
+
+    Claimed drops are copied into a local history file, so the timeline keeps
+    entries after their campaign leaves Twitch's inventory. Claim times come from
+    Twitch's per-benefit award timestamps, with the moment of claiming as fallback.
+    """
+
+    _COLUMNS: tuple[str, ...] = ("claimed_at", "game", "campaign", "drop", "rewards")
+
+    def __init__(self, manager: GUIManager, master: ttk.Widget):
+        self._manager = manager
+        self._frame = frame = ttk.LabelFrame(
+            master, text=_("gui", "claimed", "name"), padding=(4, 0, 4, 4)
+        )
+        frame.grid(column=0, row=0, sticky="nsew")
+        frame.rowconfigure(1, weight=1)
+        frame.columnconfigure(0, weight=1)
+        master.rowconfigure(0, weight=1)
+        master.columnconfigure(0, weight=1)
+        scroll = ttk.Scrollbar(frame, orient="vertical")
+        self._table = table = ttk.Treeview(
+            frame, columns=self._COLUMNS, show="headings", yscrollcommand=scroll.set
+        )
+        table.grid(column=0, row=1, sticky="nsew")
+        scroll.config(command=table.yview)
+        scroll.grid(column=1, row=1, sticky="ns")
+        headings = (
+            ("claimed_at", _("gui", "claimed", "headings", "claimed_at"), 130, "center", False),
+            ("game", _("gui", "claimed", "headings", "game"), 130, "w", False),
+            ("campaign", _("gui", "claimed", "headings", "campaign"), 190, "w", False),
+            ("drop", _("gui", "claimed", "headings", "drop"), 190, "w", False),
+            ("rewards", _("gui", "claimed", "headings", "rewards"), 240, "w", True),
+        )
+        for cid, text, width, anchor, stretch in headings:
+            table.heading(cid, text=text, anchor=anchor)
+            table.column(cid, width=width, minwidth=70, stretch=stretch)
+        self._status = ttk.Label(frame, text="")
+        self._status.grid(column=0, row=2, columnspan=2, sticky="w", pady=(4, 0))
+        manager.tabs.add_view_event(self._on_tab_switched)
+        self._history: dict[str, dict[str, Any]] = json_load(CLAIMS_PATH, {})
+        self._dirty = True
+
+    def _on_tab_switched(self, event: "tk.Event[ttk.Notebook]") -> None:
+        if self._manager.tabs._nb.select() == str(self._frame) and self._dirty:
+            self.refresh()
+
+    def mark_dirty(self) -> None:
+        """Mark the tab as stale. Refreshes immediately if it's on screen."""
+        self._dirty = True
+        if self._manager.tabs._nb.select() == str(self._frame):
+            self.refresh()
+
+    def ingest(self) -> None:
+        """
+        Merge every claimed drop Twitch currently reports into the local history.
+
+        Runs after each inventory fetch and after each claim, so claims outlive
+        the campaigns that Twitch eventually stops returning.
+        """
+        changed = False
+        for campaign in self._manager._twitch.inventory:
+            for drop in campaign.drops:
+                if not drop.is_claimed:
+                    continue
+                claimed_at = drop.claimed_at
+                record = self._history.setdefault(drop.id, {})
+                values: dict[str, Any] = {
+                    "claimed_at": claimed_at.isoformat() if claimed_at is not None else None,
+                    "game": campaign.game.name,
+                    "campaign": campaign.name.strip(),
+                    "drop": drop.name,
+                    "rewards": drop.rewards_text(),
+                }
+                for key, value in values.items():
+                    # never drop a known time just because Twitch stopped reporting it
+                    if value is None or record.get(key) == value:
+                        continue
+                    record[key] = value
+                    changed = True
+        if changed:
+            json_save(CLAIMS_PATH, self._history, sort=True)
+            self._dirty = True
+
+    def refresh(self) -> None:
+        self.ingest()
+        rows: list[tuple[datetime | None, str, str, str, str]] = []
+        for record in self._history.values():
+            claimed_at: datetime | None = None
+            stored_time = record.get("claimed_at")
+            if stored_time:
+                try:
+                    claimed_at = datetime.fromisoformat(stored_time)
+                except ValueError:
+                    pass
+            rows.append(
+                (
+                    claimed_at,
+                    record.get("game", "?"),
+                    record.get("campaign", "?"),
+                    record.get("drop", "?"),
+                    record.get("rewards", ""),
+                )
+            )
+        # newest first; entries with no reported award time sort to the bottom
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        rows.sort(key=lambda row: row[0] or epoch, reverse=True)
+        table = self._table
+        table.delete(*table.get_children())
+        for claimed_at, game, campaign_name, drop_name, rewards in rows:
+            when = (
+                claimed_at.astimezone().strftime("%Y-%m-%d %H:%M")
+                if claimed_at is not None
+                else _("gui", "claimed", "unknown_time")
+            )
+            table.insert("", "end", values=(when, game, campaign_name, drop_name, rewards))
+        if rows:
+            games = {row[1] for row in rows}
+            self._status.config(
+                text=_("gui", "claimed", "summary").format(count=len(rows), games=len(games))
+            )
+        else:
+            self._status.config(text=_("gui", "claimed", "empty"))
+        self._dirty = False
+
+
 ##########################################
 # GUI DEFINITION END / GUI MANAGER START #
 ##########################################
@@ -2930,6 +3164,10 @@ class GUIManager:
         inv_frame = ttk.Frame(root_frame, padding=8)
         self.inv = InventoryOverview(self, inv_frame)
         self.tabs.add_tab(inv_frame, name=_("gui", "tabs", "inventory"))
+        # Claimed tab (timeline of claimed drops)
+        claimed_frame = ttk.Frame(root_frame, padding=8)
+        self.claimed = ClaimedTimeline(self, claimed_frame)
+        self.tabs.add_tab(claimed_frame, name=_("gui", "tabs", "claimed"))
         # This Week tab (weekly campaign picker)
         week_frame = ttk.Frame(root_frame, padding=8)
         self.weekly = WeeklyPicker(self, week_frame)
@@ -3140,9 +3378,13 @@ class GUIManager:
 
     def update_stats(self):
         self.stats.update()
+        self.claimed.ingest()
+        self.claimed.mark_dirty()
 
     def set_games(self, games: set[Game]) -> None:
         self.settings.set_games(games)
+        self.claimed.ingest()
+        self.claimed.mark_dirty()
 
     def display_drop(
         self, drop: TimedDrop, *, countdown: bool = True, subone: bool = False
