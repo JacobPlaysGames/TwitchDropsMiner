@@ -17,7 +17,7 @@ from PIL.ImageTk import PhotoImage
 if TYPE_CHECKING:
     from gui import GUIManager
     from PIL.Image import Image
-    from typing_extensions import NotRequired, TypeAlias
+    from typing_extensions import TypeAlias
 
 
 ImageHash = NewType("ImageHash", str)
@@ -27,11 +27,17 @@ ImageSize: TypeAlias = "tuple[int, int]"
 class ExpiringHash(TypedDict):
     hash: ImageHash
     expires: datetime
-    fallback: NotRequired[bool]
+    fallback: bool
 
 
 Hashes = Dict[URLType, ExpiringHash]
 default_database: Hashes = {}
+
+
+class _FetchLock:
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.users = 0
 
 
 class ImageCache:
@@ -57,7 +63,7 @@ class ImageCache:
         self._photos: dict[tuple[ImageHash, ImageSize], PhotoImage] = {}
         # one lock per URL, so concurrent requests for the same image only fetch it once,
         # while requests for different images don't wait for each other
-        self._fetch_locks: dict[URLType, asyncio.Lock] = {}
+        self._fetch_locks: dict[URLType, _FetchLock] = {}
         self._fetch_slots = asyncio.Semaphore(self.MAX_CONCURRENT_FETCHES)
         self._altered: bool = False
         # cleanup the URLs
@@ -89,8 +95,9 @@ class ImageCache:
         if self._altered or force:
             json_save(CACHE_DB, self._hashes, sort=True)
 
-    def _new_expires(self, lifetime: timedelta | None = None) -> datetime:
-        return datetime.now(timezone.utc) + (lifetime or self.LIFETIME)
+    def _new_expires(self, *, fallback: bool = False) -> datetime:
+        lifetime = self.FALLBACK_LIFETIME if fallback else self.LIFETIME
+        return datetime.now(timezone.utc) + lifetime
 
     def _hash(self, image: Image) -> ImageHash:
         pixel_data = list(
@@ -111,8 +118,6 @@ class ImageCache:
             del self._hashes[url]
             return None
         img_hash = entry["hash"]
-        lifetime = self.FALLBACK_LIFETIME if entry.get("fallback", False) else None
-        entry["expires"] = self._new_expires(lifetime)
         image: Image | None = self._images.get(img_hash)
         if image is None:
             try:
@@ -121,6 +126,7 @@ class ImageCache:
                 self._images[img_hash] = image = loaded
             except (FileNotFoundError, Image_module.UnidentifiedImageError, OSError):
                 return None
+        entry["expires"] = self._new_expires(fallback=bool(entry.get("fallback")))
         return image, img_hash
 
     async def _fetch(self, url: URLType) -> tuple[Image, ImageHash]:
@@ -137,7 +143,7 @@ class ImageCache:
             except Exception:
                 pass
         is_fallback = image is None
-        if image is None:
+        if is_fallback:
             # use a blank white image as a fallback
             image = Image_module.new("RGB", (10, 10), (255, 255, 255))
         img_hash = self._hash(image)
@@ -145,9 +151,7 @@ class ImageCache:
         image.save(CACHE_PATH / img_hash)
         self._hashes[url] = {
             "hash": img_hash,
-            "expires": self._new_expires(
-                self.FALLBACK_LIFETIME if is_fallback else None
-            ),
+            "expires": self._new_expires(fallback=is_fallback),
             "fallback": is_fallback,
         }
         return image, img_hash
@@ -158,17 +162,21 @@ class ImageCache:
             image, img_hash = cached
         else:
             # concurrent requests for the same image share a single download
-            lock = self._fetch_locks.setdefault(url, asyncio.Lock())
+            entry = self._fetch_locks.get(url)
+            if entry is None:
+                entry = self._fetch_locks[url] = _FetchLock()
+            entry.users += 1
             try:
-                async with lock:
+                async with entry.lock:
                     cached = self._cached(url)  # another task may have fetched it meanwhile
                     if cached is not None:
                         image, img_hash = cached
                     else:
                         image, img_hash = await self._fetch(url)
             finally:
-                # drop the lock entry once no task is using it, so the dict doesn't grow forever
-                if self._fetch_locks.get(url) is lock:
+                # drop the lock entry only when no task still holds or waits for it
+                entry.users -= 1
+                if entry.users == 0 and self._fetch_locks.get(url) is entry:
                     del self._fetch_locks[url]
         # NOTE: If self._hashes ever stops being updated in both above if cases,
         # this will need to be moved
