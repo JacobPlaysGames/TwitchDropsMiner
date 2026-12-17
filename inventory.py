@@ -185,10 +185,12 @@ class BaseDrop:
         return self._claim_time
 
     async def claim(self) -> bool:
+        was_claimed = self.is_claimed
         result = await self._claim()
         if result:
             self.is_claimed = result
-            self._claim_time = datetime.now(timezone.utc)
+            if not was_claimed:
+                self._claim_time = datetime.now(timezone.utc)
             claim_text = (
                 f"{self.campaign.game.name}\n"
                 f"{self.rewards_text()} "

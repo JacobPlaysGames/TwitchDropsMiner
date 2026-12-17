@@ -3049,11 +3049,14 @@ class ClaimedTimeline:
         for record in self._history.values():
             claimed_at: datetime | None = None
             stored_time = record.get("claimed_at")
-            if stored_time:
+            if isinstance(stored_time, str) and stored_time:
                 try:
                     claimed_at = datetime.fromisoformat(stored_time)
                 except ValueError:
                     pass
+                else:
+                    if claimed_at.tzinfo is None:
+                        claimed_at = claimed_at.replace(tzinfo=timezone.utc)
             rows.append(
                 (
                     claimed_at,

@@ -664,7 +664,7 @@ class Twitch:
         """
         if (game := channel.game) is None:
             return MAX_INT
-        # boosted games get highest priority (after pinned channels)
+        # boosted games get highest priority (pinned channels break ties within a game)
         if game.name in self.settings.boosted_games:
             return -1
         # force-watched games get priority after boosted but before wanted
@@ -1722,8 +1722,10 @@ class Twitch:
             for task in add_campaign_tasks:
                 task.cancel()
             raise
-        # remove the rows of campaigns that are gone from the inventory
-        self.gui.inv.finish_refresh()
+        finally:
+            # remove the rows of campaigns that are gone from the inventory,
+            # even if adding campaigns failed partway through
+            self.gui.inv.finish_refresh()
         self._mnt_triggers.extend(sorted(switch_triggers))
         # trim out all triggers that we're already past
         now = datetime.now(timezone.utc)

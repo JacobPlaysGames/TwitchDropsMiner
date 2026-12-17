@@ -35,6 +35,8 @@ default_database: Hashes = {}
 
 class ImageCache:
     LIFETIME = timedelta(days=7)
+    # fallback images are cached briefly so a temporary network error gets retried soon
+    FALLBACK_LIFETIME = timedelta(hours=1)
     # how many images can be downloaded at the same time
     MAX_CONCURRENT_FETCHES = 8
 
@@ -86,8 +88,8 @@ class ImageCache:
         if self._altered or force:
             json_save(CACHE_DB, self._hashes, sort=True)
 
-    def _new_expires(self) -> datetime:
-        return datetime.now(timezone.utc) + self.LIFETIME
+    def _new_expires(self, lifetime: timedelta | None = None) -> datetime:
+        return datetime.now(timezone.utc) + (lifetime or self.LIFETIME)
 
     def _hash(self, image: Image) -> ImageHash:
         pixel_data = list(
@@ -129,6 +131,7 @@ class ImageCache:
                         image.load()  # decode while the response buffer is still around
             except Exception:
                 pass
+        is_fallback = image is None
         if image is None:
             # use a blank white image as a fallback
             image = Image_module.new("RGB", (10, 10), (255, 255, 255))
@@ -137,7 +140,9 @@ class ImageCache:
         image.save(CACHE_PATH / img_hash)
         self._hashes[url] = {
             "hash": img_hash,
-            "expires": self._new_expires()
+            "expires": self._new_expires(
+                self.FALLBACK_LIFETIME if is_fallback else None
+            )
         }
         return image, img_hash
 
@@ -148,12 +153,17 @@ class ImageCache:
         else:
             # concurrent requests for the same image share a single download
             lock = self._fetch_locks.setdefault(url, asyncio.Lock())
-            async with lock:
-                cached = self._cached(url)  # another task may have fetched it meanwhile
-                if cached is not None:
-                    image, img_hash = cached
-                else:
-                    image, img_hash = await self._fetch(url)
+            try:
+                async with lock:
+                    cached = self._cached(url)  # another task may have fetched it meanwhile
+                    if cached is not None:
+                        image, img_hash = cached
+                    else:
+                        image, img_hash = await self._fetch(url)
+            finally:
+                # drop the lock entry once no task is using it, so the dict doesn't grow forever
+                if self._fetch_locks.get(url) is lock:
+                    del self._fetch_locks[url]
         # NOTE: If self._hashes ever stops being updated in both above if cases,
         # this will need to be moved
         self._altered = True

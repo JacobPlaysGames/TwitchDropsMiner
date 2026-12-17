@@ -70,6 +70,8 @@ if sys.platform == "win32":
 
     if not tcltk_info.data_files:
         stage = Path("build", "tcl9_data")
+        if stage.exists():
+            shutil.rmtree(stage)
         for zip_pattern, inner_dir, root_name in (
             ("libtcl*.zip", "tcl_library", "_tcl_data"),
             ("libtk*.zip", "tk_library", "_tk_data"),
